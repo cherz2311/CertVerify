@@ -1,7 +1,12 @@
 import express from 'express';
+import crypto from 'crypto';
 import { z } from 'zod';
 import { User, USER_ROLES } from '../models/User.js';
 import { authenticate, signJwt } from '../middleware/auth.js';
+import { sendPasswordResetEmail } from '../services/email.js';
+
+const RESET_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
+const hashToken = (raw) => crypto.createHash('sha256').update(raw).digest('hex');
 
 const router = express.Router();
 
@@ -109,6 +114,73 @@ router.post('/login', async (req, res, next) => {
 
 router.get('/me', authenticate, async (req, res) => {
   res.json({ user: req.user });
+});
+
+const forgotSchema = z.object({ email: z.string().email() });
+
+router.post('/forgot-password', async (req, res, next) => {
+  try {
+    const { email } = forgotSchema.parse(req.body);
+    const genericResponse = {
+      message: 'If an account exists for that email, a reset link has been sent.'
+    };
+
+    const user = await User.findOne({ email: email.toLowerCase() });
+    // Always return the same response — don't leak whether the email exists.
+    if (!user || !user.isActive) return res.json(genericResponse);
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    user.resetPasswordTokenHash = hashToken(rawToken);
+    user.resetPasswordExpires = new Date(Date.now() + RESET_TOKEN_TTL_MS);
+    await user.save();
+
+    const frontendOrigin = process.env.FRONTEND_ORIGIN || 'http://localhost:5173';
+    const resetUrl = `${frontendOrigin}/reset-password?token=${rawToken}`;
+
+    sendPasswordResetEmail(user.email, resetUrl, user.name).catch((err) => {
+      console.error('Failed to send password-reset email:', err.message);
+    });
+
+    return res.json(genericResponse);
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      return res.status(400).json({ message: 'Invalid input', issues: err.issues });
+    }
+    next(err);
+  }
+});
+
+const resetSchema = z.object({
+  token: z.string().min(32),
+  password: z.string().min(6),
+});
+
+router.post('/reset-password', async (req, res, next) => {
+  try {
+    const { token, password } = resetSchema.parse(req.body);
+    const tokenHash = hashToken(token);
+
+    const user = await User.findOne({
+      resetPasswordTokenHash: tokenHash,
+      resetPasswordExpires: { $gt: new Date() },
+    }).select('+resetPasswordTokenHash +resetPasswordExpires');
+
+    if (!user) {
+      return res.status(400).json({ message: 'Reset link is invalid or has expired. Request a new one.' });
+    }
+
+    user.passwordHash = password; // pre-save hook re-hashes it
+    user.resetPasswordTokenHash = undefined;
+    user.resetPasswordExpires = undefined;
+    await user.save();
+
+    return res.json({ message: 'Password reset successfully. You can now log in.' });
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      return res.status(400).json({ message: 'Invalid input', issues: err.issues });
+    }
+    next(err);
+  }
 });
 
 router.post('/request-access', authenticate, async (req, res, next) => {

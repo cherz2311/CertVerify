@@ -483,18 +483,21 @@ router.post('/link-wallet', authenticate, async (req, res, next) => {
     
     // Check if wallet is already linked to another user
     const existingUser = await User.findOne({ walletAddress });
-    if (existingUser && existingUser._id.toString() !== req.user.id) {
+    if (existingUser && existingUser._id.toString() !== req.user.sub) {
       return res.status(400).json({ message: 'Wallet address is already linked to another account' });
     }
-    
-    // Update user with wallet address
+
     const user = await User.findByIdAndUpdate(
-      req.user.id,
+      req.user.sub,
       { walletAddress },
       { new: true }
     );
-    
-    res.json({ 
+
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    res.json({
       message: 'Wallet linked successfully',
       user: {
         id: user._id,
@@ -514,12 +517,16 @@ router.post('/link-wallet', authenticate, async (req, res, next) => {
 router.delete('/unlink-wallet', authenticate, async (req, res, next) => {
   try {
     const user = await User.findByIdAndUpdate(
-      req.user.id,
+      req.user.sub,
       { $unset: { walletAddress: 1 } },
       { new: true }
     );
-    
-    res.json({ 
+
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    res.json({
       message: 'Wallet unlinked successfully',
       user: {
         id: user._id,
@@ -538,7 +545,10 @@ router.delete('/unlink-wallet', authenticate, async (req, res, next) => {
 // Get user's wallet status
 router.get('/wallet-status', authenticate, async (req, res, next) => {
   try {
-    const user = await User.findById(req.user.id);
+    const user = await User.findById(req.user.sub);
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' });
+    }
     res.json({
       hasWallet: !!user.walletAddress,
       walletAddress: user.walletAddress,

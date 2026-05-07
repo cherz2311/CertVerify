@@ -26,7 +26,10 @@ const userSchema = new mongoose.Schema(
     },
     accessRequestedAt: { type: Date },
     lastLoginAt: { type: Date },
-    isActive: { type: Boolean, default: true }
+    isActive: { type: Boolean, default: true },
+    // Password-reset: store SHA-256 hash of the token, never the token itself.
+    resetPasswordTokenHash: { type: String, select: false },
+    resetPasswordExpires: { type: Date, select: false }
   },
   { 
     timestamps: true,

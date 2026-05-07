@@ -194,7 +194,9 @@ const WalletConnection = () => {
             
             <div>
               <span className="font-medium">Balance:</span>
-              <span className="ml-2">{balance?.toFixed(4)} ETH</span>
+              <span className="ml-2">
+                {balance != null ? `${balance.toFixed(4)} ETH` : 'Unavailable (RPC busy)'}
+              </span>
             </div>
 
             {!isLocalhost && (

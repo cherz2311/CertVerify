@@ -107,7 +107,6 @@ Quick checks
 - `npm run start:frontend` Start UI
 - `npm run start:all` Run both concurrently
 - `npm run deploy` Deploy contracts to Sepolia
-- `npm run test:sepolia` Connection test
 
 ## Troubleshooting
 

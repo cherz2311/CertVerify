@@ -1,6 +1,85 @@
 import { create } from 'zustand'
 import { ethers } from 'ethers'
 
+// Public Sepolia RPC endpoints — used as fallbacks when the user's MetaMask
+// default RPC is rate-limited (error -32002). Order matters: most reliable first.
+const SEPOLIA_RPC_URLS = [
+  'https://ethereum-sepolia-rpc.publicnode.com',
+  'https://rpc.sepolia.org',
+  'https://sepolia.gateway.tenderly.co',
+  'https://1rpc.io/sepolia',
+]
+
+// Friendly message for known MetaMask/JSON-RPC error codes.
+const friendlyRpcError = (error) => {
+  if (!error) return 'Unknown wallet error'
+  // -32002: request already pending OR upstream RPC rate-limited (recent MetaMask reuses this code).
+  if (error.code === -32002) {
+    if (typeof error.message === 'string' && error.message.includes('too many errors')) {
+      return 'Sepolia RPC is rate-limited right now. Try again in ~30 seconds, or switch to a different RPC in MetaMask network settings.'
+    }
+    return 'A MetaMask request is already pending — please open MetaMask and respond to it.'
+  }
+  if (error.code === 4001) return 'Connection request rejected in MetaMask.'
+  if (error.code === -32603) return 'MetaMask internal error. Try reloading the page.'
+  return error.message || String(error)
+}
+
+// Retry an async RPC call with exponential backoff. Only retries transient
+// rate-limit / network errors (-32002, -32603, network errors). Rejections
+// like 4001 (user denied) bubble up immediately.
+const withRpcRetry = async (fn, { retries = 3, baseDelayMs = 400 } = {}) => {
+  let lastError
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await fn()
+    } catch (error) {
+      lastError = error
+      const isTransient =
+        error?.code === -32002 ||
+        error?.code === -32603 ||
+        error?.code === -32005 || // request limit exceeded
+        (typeof error?.message === 'string' && /too many|rate|timeout|network/i.test(error.message))
+      if (!isTransient || attempt === retries) throw error
+      const delay = baseDelayMs * Math.pow(2, attempt)
+      await new Promise((r) => setTimeout(r, delay))
+    }
+  }
+  throw lastError
+}
+
+// Fetch balance via injected provider with retry; on persistent failure, fall
+// back to a public Sepolia RPC. Returns balance in ETH (number) or null.
+const fetchBalanceWithFallback = async (address, chainIdHex) => {
+  try {
+    const wei = await withRpcRetry(() =>
+      window.ethereum.request({ method: 'eth_getBalance', params: [address, 'latest'] })
+    )
+    return parseInt(wei, 16) / 1e18
+  } catch (primaryError) {
+    // Only attempt public-RPC fallback on Sepolia.
+    if (chainIdHex !== '0xaa36a7') {
+      console.warn('Balance fetch failed, no fallback for chain', chainIdHex, primaryError)
+      return null
+    }
+    for (const url of SEPOLIA_RPC_URLS) {
+      try {
+        const provider = new ethers.JsonRpcProvider(url)
+        const wei = await provider.getBalance(address)
+        return Number(ethers.formatEther(wei))
+      } catch (fallbackError) {
+        console.warn(`Fallback RPC ${url} failed:`, fallbackError?.message || fallbackError)
+      }
+    }
+    console.warn('All Sepolia fallback RPCs failed; returning null balance')
+    return null
+  }
+}
+
+// Module-level flag so MetaMask event listeners are only registered once,
+// even if connectWallet runs again (e.g. after accountsChanged).
+let metamaskListenersAttached = false
+
 const useWallet = create((set, get) => ({
   // Wallet state
   isConnected: false,
@@ -24,33 +103,31 @@ const useWallet = create((set, get) => ({
         throw new Error('MetaMask is not installed. Please install MetaMask to continue.')
       }
 
-      // Request account access
-      const accounts = await window.ethereum.request({
-        method: 'eth_requestAccounts'
-      })
+      // Request account access (with retry for transient RPC errors)
+      const accounts = await withRpcRetry(() =>
+        window.ethereum.request({ method: 'eth_requestAccounts' })
+      )
 
       if (accounts.length === 0) {
         throw new Error('No accounts found')
       }
 
       const address = accounts[0]
-      
-      // Get chain ID
-      const chainId = await window.ethereum.request({
-        method: 'eth_chainId'
-      })
 
-      // Get balance
-      const balance = await window.ethereum.request({
-        method: 'eth_getBalance',
-        params: [address, 'latest']
-      })
+      // Get chain ID (with retry)
+      const chainIdHex = await withRpcRetry(() =>
+        window.ethereum.request({ method: 'eth_chainId' })
+      )
+
+      // Balance fetch is best-effort: if the user's RPC is rate-limited we
+      // still want the wallet to connect so they can retry/switch networks.
+      const balance = await fetchBalanceWithFallback(address, chainIdHex)
 
       set({
         isConnected: true,
         address,
-        chainId: parseInt(chainId, 16),
-        balance: parseInt(balance, 16) / Math.pow(10, 18), // Convert wei to ETH
+        chainId: parseInt(chainIdHex, 16),
+        balance,
         isConnecting: false,
         error: null
       })
@@ -65,18 +142,22 @@ const useWallet = create((set, get) => ({
         console.log('Wallet not linked, will need to link manually')
       }
 
-      return { address, chainId: parseInt(chainId, 16) }
+      return { address, chainId: parseInt(chainIdHex, 16) }
     } catch (error) {
-      console.error('Error connecting wallet:', error)
+      const friendly = friendlyRpcError(error)
+      console.error('Error connecting wallet:', friendly, error)
       set({
         isConnected: false,
         address: null,
         chainId: null,
         balance: null,
         isConnecting: false,
-        error: error.message
+        error: friendly
       })
-      throw error
+      const wrapped = new Error(friendly)
+      wrapped.code = error?.code
+      wrapped.cause = error
+      throw wrapped
     }
   },
 
@@ -106,7 +187,7 @@ const useWallet = create((set, get) => ({
               {
                 chainId: '0xaa36a7', // 11155111 in hex
                 chainName: 'Sepolia',
-                rpcUrls: ['https://sepolia.infura.io/v3/77500932fa5142a88b06de9ac9a9c8c1'],
+                rpcUrls: SEPOLIA_RPC_URLS,
                 nativeCurrency: {
                   name: 'SepoliaETH',
                   symbol: 'SepoliaETH',
@@ -161,20 +242,39 @@ const useWallet = create((set, get) => ({
   },
 
   setupEventListeners: () => {
-    if (!window.ethereum) return
+    if (!window.ethereum || metamaskListenersAttached) return
+    metamaskListenersAttached = true
 
-    // Listen for account changes
-    window.ethereum.on('accountsChanged', (accounts) => {
+    // Account switched in MetaMask — refresh address + balance without
+    // re-running the full connectWallet flow (which would re-register listeners).
+    window.ethereum.on('accountsChanged', async (accounts) => {
       if (accounts.length === 0) {
         get().disconnectWallet()
-      } else {
-        get().connectWallet()
+        return
       }
+      const address = accounts[0]
+      const chainIdHex = await window.ethereum
+        .request({ method: 'eth_chainId' })
+        .catch(() => null)
+      const balance = chainIdHex
+        ? await fetchBalanceWithFallback(address, chainIdHex)
+        : null
+      set({
+        isConnected: true,
+        address,
+        chainId: chainIdHex ? parseInt(chainIdHex, 16) : get().chainId,
+        balance,
+        error: null,
+      })
     })
 
-    // Listen for chain changes
-    window.ethereum.on('chainChanged', (chainId) => {
-      set({ chainId: parseInt(chainId, 16) })
+    // Chain switched — update chainId AND refetch balance for the new chain.
+    window.ethereum.on('chainChanged', async (chainIdHex) => {
+      const address = get().address
+      const balance = address
+        ? await fetchBalanceWithFallback(address, chainIdHex)
+        : null
+      set({ chainId: parseInt(chainIdHex, 16), balance })
     })
   },
 
@@ -206,7 +306,7 @@ const useWallet = create((set, get) => ({
       const receipt = await tx.wait()
       
       return {
-        hash: receipt.transactionHash,
+        hash: receipt.hash,
         blockNumber: receipt.blockNumber,
         gasUsed: receipt.gasUsed.toString()
       }

@@ -65,6 +65,14 @@ export default function LoginPage(){
           </div>
           {error && <div className="badge status invalid" style={{marginBottom:12}}>{error}</div>}
           <button className="btn" disabled={loading}>{loading?'Logging in...':'Login'}</button>
+          <div style={{marginTop:12, textAlign:'right'}}>
+            <a
+              onClick={() => navigate('/forgot-password')}
+              style={{color:'#2563eb', cursor:'pointer', fontSize:14, textDecoration:'underline'}}
+            >
+              Forgot password?
+            </a>
+          </div>
         </form>
         <div style={{marginTop:16,color:'#6b7280',fontSize:14}}>
           <div><strong>Demo credentials:</strong></div>
